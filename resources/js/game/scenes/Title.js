@@ -9,6 +9,7 @@ import { auth, session } from '../api/client.js';
 import { messageOf } from '../api/errors.js';
 import { withJosa } from '../systems/josa.js';
 import { audio } from '../audio.js';
+import { addOddplayMark } from '../ui/OddplayMark.js';
 import { addBrandLogo, titleLogoBox } from '../brand.js';
 import { openInstallGuide, installButtonLabel } from '../ui/InstallModal.js';
 import { shouldGate } from '../../pwa.js';
@@ -24,6 +25,7 @@ export class TitleScene extends Phaser.Scene {
         this.modalCount = 0;
         syncView();
         setupCamera(this, CSS.bg);
+        addOddplayMark(this);
         relayoutOnChange(this, () => ({ notice: this.notice }));
         addScreenBg(this, 'bgscreen_title'); // 이미지 스킨 배경(없으면 기존 패턴)
         audio.bgm('bgm_title', this); // 자동재생 잠금이면 첫 클릭/터치 후 재생

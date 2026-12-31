@@ -9,6 +9,7 @@ import { L, setupCamera, relayoutOnChange } from '../layout.js';
 import { auth, session } from '../api/client.js';
 import { messageOf, ERROR_MESSAGES, CODE_FIELD } from '../api/errors.js';
 import { audio } from '../audio.js';
+import { addOddplayMark } from '../ui/OddplayMark.js';
 import { addBrandLogo, brandVariant } from '../brand.js';
 
 // 인증 화면 3모드: guest(닉네임) / login(이메일·비밀번호) / register(캐릭터명 실시간 확인·이메일·비밀번호·확인·약관).
@@ -39,6 +40,7 @@ export class AuthScene extends Phaser.Scene {
         this.busy = false;
         syncView();
         setupCamera(this, CSS.bg);
+        addOddplayMark(this);
         relayoutOnChange(this, () => ({ mode: this.mode, form: this.collect(), terms: this.terms }));
         audio.bgm('bgm_title', this); // 타이틀과 같은 트랙이면 끊기지 않고 이어짐
         addScreenBg(this, 'bgscreen_title'); // 이미지 스킨 배경(없으면 기존 패턴)
