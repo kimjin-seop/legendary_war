@@ -108,6 +108,8 @@ export function defeatCauseText(ec) {
 // ---------- 대사 시청 기록(localStorage, 계정별) ----------
 const seenKey = () => `srpg.campaign.seen.v1.${session.user?.id ?? session.user?.name ?? 'anon'}`;
 function seenSet() { try { return new Set(JSON.parse(localStorage.getItem(seenKey()) ?? '[]')); } catch { return new Set(); } }
+// 장면의 기록 키: rev(정수)가 있으면 id@rev -> 대본을 고치고 rev 를 올리면 이미 본 계정에도 한 번 더 재생된다. rev 가 없으면 기존처럼 id
+const sceneSeenKey = (s) => (Number.isInteger(s.rev) ? `${s.id}@${s.rev}` : s.id);
 export const isSeen = (id) => seenSet().has(id);
 export function markSeen(id) {
     try { const s = seenSet(); s.add(id); localStorage.setItem(seenKey(), JSON.stringify([...s])); } catch { /* 저장 불가 환경: 매번 재생 */ }
@@ -126,10 +128,17 @@ async function scenesFor(code) {
     } catch (e) { console.warn('[campaign] 대사 데이터 로드 실패', e); return { list: [], all: [] }; }
 }
 
-// 대사 장면 id 목록 -> 차례로 재생 후 next 로. 각 장면은 시작 시 seen 으로 기록(스킵해도 다시 재생하지 않음)
-function chain(ids, next, chapter) {
+// 장 첫·마지막 판정용 스테이지 코드 목록: 서버 sort_order(플레이 순서) 기준. 캐시에 없는 코드가 있으면 대사 파일 순서 그대로
+function stageCodesInOrder(all) {
+    const codes = [...new Set(all.map((s) => s.stage_code).filter(Boolean))];
+    const order = new Map([...stageCache.values()].map((s) => [s.code, Number(s.sort_order)]));
+    return codes.every((c) => Number.isFinite(order.get(c))) ? codes.sort((a, b) => order.get(a) - order.get(b)) : codes;
+}
+
+// 대사 장면 목록 -> 차례로 재생 후 next 로. 각 장면은 시작 시 seen 으로 기록(스킵해도 다시 재생하지 않음)
+function chain(scenes, next, chapter) {
     let n = next;
-    for (let i = ids.length - 1; i >= 0; i -= 1) n = { scene: 'Dialogue', data: { source: 'campaign', chapter, id: ids[i], next: n } };
+    for (let i = scenes.length - 1; i >= 0; i -= 1) n = { scene: 'Dialogue', data: { source: 'campaign', chapter, id: scenes[i].id, next: n } };
     return n;
 }
 function go(scene, target) { scene.scene.start(target.scene, target.data); }
@@ -138,35 +147,35 @@ function go(scene, target) { scene.scene.start(target.scene, target.data); }
 export async function playBeforeStage(scene, stage, next) {
     const code = stage?.code ?? '';
     const { list, all } = await scenesFor(code);
-    const ids = [];
-    const firstStage = all.find((s) => s.stage_code)?.stage_code;
+    const scenes = [];
+    const firstStage = stageCodesInOrder(all)[0];
     // 장 오프닝(chapter_start)이 여럿이면(시나리오 v2 open_a/open_b 등) 파일 순서대로 모두 재생 — 이전엔 첫 장면만 재생해 나머지가 누락됐다. 장면별 seen 기록은 그대로
-    if (code === firstStage) all.filter((s) => s.timing === 'chapter_start').forEach((open) => { if (!isSeen(open.id)) ids.push(open.id); });
+    if (code === firstStage) all.filter((s) => s.timing === 'chapter_start').forEach((open) => { if (!isSeen(sceneSeenKey(open))) scenes.push(open); });
     // 같은 스테이지의 before_battle 장면이 여럿이면(ch12_s3 = 막간 ch12_i1 2줄 + ch12_s3_pre 16줄) 파일 순서대로 모두 재생 — 이전엔 첫 장면만 재생해 2줄 뒤 바로 전투로 넘어갔다
-    list.filter((s) => s.timing === 'before_battle').forEach((pre) => { if (!isSeen(pre.id)) ids.push(pre.id); });
-    ids.forEach(markSeen);
+    list.filter((s) => s.timing === 'before_battle').forEach((pre) => { if (!isSeen(sceneSeenKey(pre))) scenes.push(pre); });
+    scenes.forEach((s) => markSeen(sceneSeenKey(s)));
     if (!scene.sys?.isActive?.()) return;
-    go(scene, ids.length ? chain(ids, next, chapterOfCode(code)) : next);
+    go(scene, scenes.length ? chain(scenes, next, chapterOfCode(code)) : next);
 }
 
 // 결과 후: 승리면 <code>_post(after_clear 미시청 / after_first_clear 는 첫 클리어) + 장 마지막 스테이지면 chapter_end 를 재생 후 next.
 export async function playAfterStage(scene, stageId, result, next) {
     const stage = result?.win ? await stageById(stageId) : null;
     const code = stage?.code ?? '';
-    const ids = [];
+    const scenes = [];
     if (code) {
         const { list, all } = await scenesFor(code);
         // 같은 스테이지의 post 장면이 여럿이면(3막 a3e5_post/post2) 파일 순서대로 모두 재생
         list.filter((s) => s.timing === 'after_clear' || s.timing === 'after_first_clear')
-            .forEach((post) => { if (!isSeen(post.id) && (post.timing === 'after_clear' || result?.first_clear)) ids.push(post.id); });
-        const lastStage = [...all].reverse().find((s) => s.stage_code)?.stage_code;
+            .forEach((post) => { if (!isSeen(sceneSeenKey(post)) && (post.timing === 'after_clear' || result?.first_clear)) scenes.push(post); });
+        const lastStage = stageCodesInOrder(all).at(-1);
         // 장 마무리: chapter_end·ending(4막 a4_ending, chapter_end 동의어) 파일 순서 -> epilogue(4막 a4_epilogue) 순
         if (code === lastStage) {
             const ends = [...all.filter((s) => s.timing === 'chapter_end' || s.timing === 'ending'), ...all.filter((s) => s.timing === 'epilogue')];
-            ends.forEach((end) => { if (!isSeen(end.id)) ids.push(end.id); });
+            ends.forEach((end) => { if (!isSeen(sceneSeenKey(end))) scenes.push(end); });
         }
     }
-    ids.forEach(markSeen);
+    scenes.forEach((s) => markSeen(sceneSeenKey(s)));
     if (!scene.sys?.isActive?.()) return;
-    go(scene, ids.length ? chain(ids, next, chapterOfCode(code)) : next);
+    go(scene, scenes.length ? chain(scenes, next, chapterOfCode(code)) : next);
 }

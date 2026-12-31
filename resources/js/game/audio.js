@@ -160,6 +160,7 @@ export const audio = {
     lobbyBgm: () => (B.catalog?.has?.('bgm_lobby') ? 'bgm_lobby' : 'bgm_map'),
     // 재생 없이 미리 받기(로비 대기 중 전투·결과 BGM). 이미 있거나 받는 중이면 무시. 씬 종료로 끊기면 다음 요청 때 다시 받는다
     prefetchBgm(keys, scene) { try { (keys ?? []).forEach((k) => { if (!B.cache?.exists(k)) lazyLoad(scene, k); }); } catch { /* 무시 */ } },
+    isBgmSlot: (key) => B.catalog.has(key), // 음악 슬롯으로 등록된 키인지(로드 여부와 무관)
     hasBgm: (key) => !!B.cache?.exists(key),
     // BGM 덕킹(소유자 방식): duckPush(owner, mul) / duckPop(owner). 유효 배율 = 남은 소유자 중 가장 낮은 값, 비어 있으면 1(원래 볼륨).
     //  소유자: CutsceneSfx 인스턴스(컷 중 -6dB)·'battle.result'(승리 결과창)·'battle_voice.hero'(영웅 사망 2.6초). 같은 소유자 재push 는 값 교체. stopBgm 은 전부 해제

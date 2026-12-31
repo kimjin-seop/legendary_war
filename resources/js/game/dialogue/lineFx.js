@@ -42,9 +42,11 @@ export class LineFx {
     }
 
     // 줄이 화면에 나올 때 1회. 잘못된 값은 대사 진행을 막지 않는다(warn 1회 후 생략)
-    apply(line) {
+    // resumed: 회전·리사이즈로 같은 줄을 다시 그림 -> 유지되는 상태(bg·암전)만 복원하고 1회 효과는 재생하지 않는다
+    apply(line, { resumed = false } = {}) {
         if (!line || typeof line !== 'object') return;
         try { this.applyBg(line.bg); } catch (e) { console.warn('[dialogue] bg 효과 실패', e); }
+        if (resumed) { if (this.rect?.active && (line.blackout === true || line.fade === 'out')) this.rect.setFillStyle(0x000000, 1).setAlpha(1); return; }
         try { this.applyOverlay(line.fade, line.blackout); } catch (e) { console.warn('[dialogue] fade 효과 실패', e); }
         try { this.applyShake(line.shake); } catch (e) { console.warn('[dialogue] shake 효과 실패', e); }
         try { this.applySfx(line.sfx); } catch (e) { console.warn('[dialogue] sfx 효과 실패', e); }

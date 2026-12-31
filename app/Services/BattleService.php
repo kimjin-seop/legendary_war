@@ -63,11 +63,13 @@ class BattleService
         if ($stage->prerequisite_stage_id === null) {
             return true;
         }
+        // 이미 깬 스테이지는 선행과 무관하게 열어 둔다(플레이 순서를 바꾼 챕터에서 예전 기록이 다시 잠기지 않게)
+        $ids = [$stage->id, $stage->prerequisite_stage_id];
         if ($progress !== null) {
-            return (int) ($progress[$stage->prerequisite_stage_id]->clear_count ?? 0) > 0;
+            return (int) ($progress[$ids[0]]->clear_count ?? 0) > 0 || (int) ($progress[$ids[1]]->clear_count ?? 0) > 0;
         }
 
-        return DB::table('user_stage_progress')->where(['user_id' => $user->id, 'stage_id' => $stage->prerequisite_stage_id])->where('clear_count', '>', 0)->exists();
+        return DB::table('user_stage_progress')->where('user_id', $user->id)->whereIn('stage_id', $ids)->where('clear_count', '>', 0)->exists();
     }
 
     /** 스테이지 도전: deployment 상태 전투 생성, 적 배치는 서버가 확정(공개 정보) */

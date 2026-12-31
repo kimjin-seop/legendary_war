@@ -262,7 +262,12 @@ class GameSeedShelf extends Command
             $code = $s['code'];
             preg_match('/^ch'.$ch.'_s([1-9]|1[0-2])$/', $code, $cm) || throw new \RuntimeException("허용되지 않는 스테이지 코드(ch{$ch}_s1~s12 만): {$code}");
             (int) $s['chapter'] === $ch || throw new \RuntimeException("{$code}: chapter 는 {$ch}");
-            (int) $s['sort_order'] === $ch * 100 + (int) $cm[1] || throw new \RuntimeException("{$code}: sort_order 는 ".($ch * 100 + (int) $cm[1]).' (시간순 코드 규칙)');
+            if (in_array($ch, self::REORDERED_CHAPTERS, true)) {   // 코드 번호와 플레이 순서가 다른 챕터: 챕터 범위 안에서 겹치지만 않으면 됨
+                $no = (int) $s['sort_order'] - $ch * 100;
+                ($no >= 1 && $no <= 12 && count(array_keys(array_column($items, 'sort_order'), $s['sort_order'])) === 1) || throw new \RuntimeException("{$code}: sort_order 는 ".($ch * 100 + 1).'~'.($ch * 100 + 12).' 범위에서 중복 없이');
+            } else {
+                (int) $s['sort_order'] === $ch * 100 + (int) $cm[1] || throw new \RuntimeException("{$code}: sort_order 는 ".($ch * 100 + (int) $cm[1]).' (시간순 코드 규칙)');
+            }
             $mapId = (int) ($maps[$s['map']] ?? throw new \RuntimeException("{$code}: 맵 {$s['map']} 이(가) DB maps에 없습니다."));
             $p = $s['prerequisite'] ?? null;
             ($p === null || in_array($p, $codes, true) || preg_match('/^ch'.$ch.'_s([1-9]|1[0-2])$/', $p)) || throw new \RuntimeException("{$code}: 선행 {$p} 는 같은 챕터 ch{$ch}_s1~s12 이어야 합니다.");
@@ -387,6 +392,9 @@ class GameSeedShelf extends Command
             }
         }
     }
+
+    /** 플레이 순서(sort_order)가 코드 번호와 다른 챕터(ch12: s5->s1->s6->s2->s3->s7->s8->s4->s9->s10) */
+    private const REORDERED_CHAPTERS = [12];
 
     /** 화자 필드 존재 검사를 오류로 올리는 챕터(나머지는 경고만). 점차 확대 */
     private const STRICT_SPEAKER_CHAPTERS = [12];

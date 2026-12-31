@@ -18,6 +18,8 @@ import { gameApi } from '../api/gameApi.js';
 import { session } from '../api/client.js';
 import { loadDialogueFont, useDialogueFont } from '../dialogue/dialogueFont.js';
 import { LineFx } from '../dialogue/lineFx.js';
+import { planSeats } from '../dialogue/stageSeats.js';
+import { LineActing, LINE_STYLES, CUT_MS, readActing } from '../dialogue/lineActing.js';
 import { withUiImage } from '../ui/uiImage.js';
 
 // 대화 씬(튜토리얼·캠페인 공용): 상단 무대 = 화자 초상화(큰 투명 PNG, 좌/우), 하단 = 대사 패널(이름표·타이핑·넘기기·스킵·로그).
@@ -44,9 +46,15 @@ export class DialogueScene extends Phaser.Scene {
         this.finished = false; // 씬 인스턴스 재사용(연속 대사·튜토리얼 재열람) 시 이전 종료 플래그 초기화
         this.lines = [];
         this.meta = { caption: '', what_if: false, bgKey: null };
-        this.portraits = new Map(); // side(left|right) -> {c, img, key, info, id}
+        this.portraits = new Map(); // side(left|right) -> {c, body, img, key, info, expr, id}
         this.activeP = null;
         this.typing = null;
+        this.beat = null; // 줄 사이 대기(pause·cut) {ev, fn, pause}
+        this.lineShown = !!data?.lineShown; // lineIndex 줄이 이미 화면에 나왔는지(재배치 때 1회 효과 재생 방지)
+        this.baseBgm = data?.baseBgm ?? null; // 장면 시작 때 음악(줄 bgm 으로 바뀌었으면 끝날 때 되돌림)
+        this.lineBgm = data?.lineBgm ?? null; // 줄 bgm 으로 바뀐 음악 키 | 'stop'
+        this.bgKeep = data?.bgKeep ?? null; // 재배치 직전 배경(줄 bg 로 바뀐 것 포함)
+        this.stageKeep = data?.stageKeep ?? null; // 재배치 직전 무대의 초상 [{side, info, expr, on}](on = 강조 중, 퇴장한 초상은 없음)
         this.log = data?.log ?? [];
         // 서버 연동 튜토리얼(server:true): steps 를 stepIndex 부터 이어서 재생, 스텝 끝마다 PUT /api/tutorial {step}, 끝 = done(보상), 건너뛰기 = skipped
         this.server = !!data?.server && this.src === 'tutorial';
@@ -60,9 +68,10 @@ export class DialogueScene extends Phaser.Scene {
     create() {
         syncView();
         setupCamera(this, CSS.bg);
-        relayoutOnChange(this, () => ({ source: this.src, id: this.id, chapter: this.chapter, tokens: this.tokens, next: this.next, lineIndex: this.lineIndex, skipConfirmed: this.skipConfirmed, log: this.log, server: this.server, stepIndex: this.stepIndex }));
+        relayoutOnChange(this, () => ({ source: this.src, id: this.id, chapter: this.chapter, tokens: this.tokens, next: this.next, lineIndex: this.lineIndex, lineShown: this.lineShown, baseBgm: this.baseBgm, lineBgm: this.lineBgm, bgKeep: this.bgWant ?? this.bgKeep, stageKeep: this.stageKeep ?? [...this.portraits.values()].map((p) => ({ side: p.side, info: p.info, expr: p.expr, on: p === this.activeP })), skipConfirmed: this.skipConfirmed, log: this.log, server: this.server, stepIndex: this.stepIndex }));
         addBackdrop(this, L.lw, L.lh);
-        audio.bgm(audio.currentBgm() ?? audio.lobbyBgm(), this); // 직전 화면 음악 유지, 없으면 로비 트랙(임시 — 전용 '대화/스토리' 트랙 생기면 교체)
+        this.baseBgm ??= audio.currentBgm() ?? audio.lobbyBgm();
+        if (this.lineBgm !== 'stop') audio.bgm(this.lineBgm ?? this.baseBgm, this); // 직전 화면 음악 유지, 없으면 로비 트랙(임시 — 전용 '대화/스토리' 트랙 생기면 교체)
         this.layout();
         this.buildBackground();
         // 2026-11-14 로딩 화면 통일: 가운데 글자 대신 로딩 화면(LoadingView 덮개·대기 바). 200ms 안에 끝나면 그리지 않음
@@ -119,11 +128,13 @@ export class DialogueScene extends Phaser.Scene {
         this.loading = null;
         const b = this.box;
         const bh = this.lay.bh;
-        this.setBackground(this.meta.bgKey, true);
+        this.setBackground(this.bgKeep ?? this.meta.bgKey, true);
+        this.bgKeep = null;
         this.buildDecor();
         // 초상화 레이어(대화창 뒤)
         this.portraitLayer = this.add.container(0, 0);
         // 줄 효과 덮개(초상화 위·대화창 아래, 같은 depth 0 의 생성 순서로 쌓임). 줄 bg 는 setBackground(크로스페이드) 재사용 — dialogue/lineFx.js
+        this.acting = new LineActing(this, this.lay, this.portraits); // 줄 연출(act·emote) — dialogue/lineActing.js
         this.lineFx = new LineFx(this, { setBg: (k) => this.setBackground(k) });
         this.lineFx.attach(this.add.rectangle(0, 0, L.lw, L.lh, 0x000000, 1).setOrigin(0).setAlpha(0));
         // 대화창
@@ -154,7 +165,14 @@ export class DialogueScene extends Phaser.Scene {
             kb.on('keydown-SPACE', go);
             kb.on('keydown-ESC', (e) => { if (!this.modalCount && !e?.repeat && performance.now() - (this.lastModalEsc ?? 0) > 200) this.askSkip(); });
         }
-        this.showLine(this.lineIndex, true);
+        this.planStage();
+        this.stageKeep?.forEach((k) => this.showPortrait(k.info, k.expr, k.side)); // 재배치: 상대편 초상까지 그대로 복원
+        const on = this.stageKeep?.find((k) => k.on);
+        if (on && this.portraits.has(on.side)) { this.activeP = this.portraits.get(on.side); applySpeakerFocus(this, tween, this.portraitLayer, this.portraits, this.activeP, this.lay); }
+        this.stageKeep = null;
+        this.prefetchActing();
+        const first = readActing(this.lines[this.lineIndex], audio.isBgmSlot);
+        this.showLine(this.lineIndex, this.lineShown || !(first.style || first.pause || first.cut), this.lineShown); // 첫 줄은 즉시 표시(글자 연출 필드가 있으면 타이핑)
         this.showCaption(this.lineIndex === 0 ? this.meta.caption : ''); // 재시작 복구(중간 줄)면 캡션 생략
     }
 
@@ -285,34 +303,53 @@ export class DialogueScene extends Phaser.Scene {
         return logical ? ensurePortraitTex(this, logical, onReady) : null;
     }
 
-    sideFor(info) { return pickSide(this.portraits, this.activeP, info); } // 시오리·주인공 좌 / 그 외 우(세로 화면도 좌우 2자리)
+    // 이미 서 있으면 그 자리 > 세 명 이상 장면의 자리 계획(stageSeats) > 시오리·주인공 좌 / 그 외 우(세로 화면도 좌우 2자리)
+    sideFor(info) {
+        const here = [...this.portraits.values()].find((p) => p.id === speakerId(info));
+        return here?.side ?? this.seats?.[this.lineIndex] ?? pickSide(this.portraits, this.activeP, info);
+    }
+
+    planStage() {
+        this.seats = planSeats(this.lines.map((l) => {
+            const a = readActing(l, audio.isBgmSlot);
+            if (l.speaker === 'caption' || l.speaker === 'narrator' || a.offscreen) return null;
+            const info = speakerInfo(l.speaker);
+            if (facelessSpeaker(info, dialoguePortraitLogical(info, l.expr))) return null;
+            return { id: speakerId(info), left: info.kind === 'shiori' || info.kind === 'protagonist', exit: a.act === 'exit' };
+        }));
+    }
 
     slotX(side) { return dialogueSlotX(this.lay, side); }
 
     // 화자 초상화 표시/표정 교체, 비화자는 dim + 뒤로
-    showPortrait(info, expr) {
-        const side = this.sideFor(info);
+    // keepSide: 재배치 복원(그 자리에 등장 움직임 없이 세우고 화자 강조는 바꾸지 않음)
+    showPortrait(info, expr, keepSide = null) {
+        const side = keepSide ?? this.sideFor(info);
         let p = this.portraits.get(side);
         const line = this.lineIndex;
         // 초상 없는 일반 화자: 실루엣 자리를 만들지 않고 이름표+대사만(무대의 다른 화자는 전원 dim). portraitStage.facelessSpeaker
         const logical = dialoguePortraitLogical(info, expr);
         if ((!p || p.id !== speakerId(info)) && !(logical && this.textures.exists(texKey(logical))) && facelessSpeaker(info, logical)) {
-            this.activeP = null;
-            applySpeakerFocus(this, tween, this.portraitLayer, this.portraits, null, this.lay);
+            if (keepSide) return;
+            this.clearFocus();
             return;
         }
         // 받기 실패(tex null)여도 논리 키가 폴백(부장/병종 초상)으로 바뀌었으면 다시 그린다(실패 키는 재요청·재콜백 없음 -> 반복 없음)
-        const key = this.portraitTexFor(info, expr, (tex) => { if ((tex || dialoguePortraitLogical(info, expr) !== logical) && this.sys.isActive() && this.lineIndex === line && this.portraits.get(side)?.id === speakerId(info)) this.showPortrait(info, expr); });
+        const key = this.portraitTexFor(info, expr, (tex) => { if ((tex || dialoguePortraitLogical(info, expr) !== logical) && this.sys.isActive() && this.lineIndex === line && this.portraits.get(side)?.id === speakerId(info)) this.showPortrait(info, expr, keepSide); });
         const baseY = this.lay.baseY; // 패널 위에 살짝 겹치게(바닥 기준, 공용 규칙)
         if (!p || p.id !== speakerId(info)) {
             p?.c.destroy();
             const c = this.add.container(this.slotX(side), baseY);
             this.portraitLayer.add(c);
-            p = { c, img: null, key: null, info, side, id: speakerId(info) };
+            const body = this.add.container(0, 0); // 줄 연출(act) 전용 안쪽 컨테이너
+            c.add(body);
+            p = { c, body, img: null, key: null, info, side, id: speakerId(info) };
             this.portraits.set(side, p);
-            c.setAlpha(0);
-            c.x += side === 'left' ? -40 : side === 'right' ? 40 : 0;
-            tween(this, { targets: c, to: { alpha: 1, x: this.slotX(side) }, duration: 220, ease: 'Cubic.easeOut' });
+            if (!keepSide) {
+                c.setAlpha(0);
+                c.x += side === 'left' ? -40 : side === 'right' ? 40 : 0;
+                tween(this, { targets: c, to: { alpha: 1, x: this.slotX(side) }, duration: 220, ease: 'Cubic.easeOut' });
+            }
         }
         if (key && this.textures.exists(key)) {
             if (p.key !== key) {
@@ -322,10 +359,10 @@ export class DialogueScene extends Phaser.Scene {
                 if (p.img) { // 0.15초 크로스페이드
                     const old = p.img;
                     img.setAlpha(0);
-                    p.c.add(img);
+                    p.body.add(img);
                     tween(this, { targets: img, to: { alpha: 1 }, duration: 150 });
                     tween(this, { targets: old, to: { alpha: 0 }, duration: 150, onComplete: () => old.destroy() });
-                } else p.c.add(img);
+                } else p.body.add(img);
                 p.img = img;
                 p.key = key;
             } else if (info.kind === 'hero' && !isInstant()) { // 표정 파일이 없는 영웅: 감정은 미세한 바운스로만
@@ -335,53 +372,124 @@ export class DialogueScene extends Phaser.Scene {
             const k = `${info.code ?? info.name}`;
             if (!info.code && info.kind !== 'protagonist' && info.kind !== 'shiori' && !warned.has(k)) { warned.add(k); console.warn(`[dialogue] 초상화 없음: ${info.code ? `portrait.${info.code}` : info.name}(실루엣 표시)`); }
             const [sil, nm] = drawSilhouette(this, silhouetteH(this.lay), info.name, L.portrait ? 18 : 20);
-            p.c.add([sil, nm]);
+            p.body.add([sil, nm]);
             p.img = sil;
             p.silText = nm;
             p.key = 'silhouette';
         }
         // 화자 강조 / 비화자 dim(공용 규칙)
         p.info = info;
-        this.activeP = p;
-        applySpeakerFocus(this, tween, this.portraitLayer, this.portraits, p, this.lay);
+        p.expr = expr;
+        if (!keepSide) this.activeP = p;
+        applySpeakerFocus(this, tween, this.portraitLayer, this.portraits, this.activeP, this.lay);
+    }
+
+    clearFocus() {
+        this.activeP = null;
+        applySpeakerFocus(this, tween, this.portraitLayer, this.portraits, null, this.lay);
     }
 
     // ---- 대사 ----
-    showLine(i, instant = false) {
+    // resumed: 재배치로 이미 나온 줄을 다시 그림(1회 효과·멈춤·자동 넘김 없음)
+    showLine(i, instant = false, resumed = false) {
         const line = this.lines[i];
         if (!line) { this.finish(); return; }
+        const fxv = readActing(line, audio.isBgmSlot);
         this.lineIndex = i;
-        this.lineFx?.apply(line); // 줄 효과(sfx·shake·bg·fade·blackout). 필드 없으면 직전 암전만 풀고 그대로
+        this.lineShown = resumed;
+        this.clearBeat();
+        this.acting.settle();
+        if (fxv.pause && !resumed && !isInstant()) { // 줄이 나오기 전 멈춤: 대사창을 비우고 기다린다(클릭하면 바로)
+            this.nameBg.setVisible(false); this.nameT.setVisible(false); this.nextMark.setVisible(false);
+            this.text.setText('');
+            this.waitBeat(fxv.pause / settings.get().speed, () => this.revealLine(line, fxv, instant, false), true);
+            return;
+        }
+        this.revealLine(line, fxv, instant, resumed);
+    }
+
+    revealLine(line, fxv, instant, resumed) {
+        this.lineShown = true;
+        this.lineFx?.apply(line, { resumed }); // 줄 효과(sfx·shake·bg·fade·blackout). 필드 없으면 직전 암전만 풀고 그대로
+        if (!resumed) {
+            if (fxv.style === 'shout' && !line.shake) this.lineFx?.applyShake('light');
+            if (fxv.bgm) this.setLineBgm(fxv.bgm);
+        }
         const text = fillTokens(line.text, this.tokens);
-        if (line.speaker === 'caption' || line.speaker === 'narrator') { this.showCaptionLine(text, instant); return; }
+        if (line.speaker === 'caption' || line.speaker === 'narrator') { this.showCaptionLine(text, instant, fxv, resumed); return; }
         this.setCaptionStyle(false);
         const info = speakerInfo(line.speaker);
         this.nameT.setText(info.name);
         const nw = Math.max(120, this.nameT.width + 40);
         setSliceSize(this.nameBg, nw, this.lay.nameH); // 이미지 스킨(dialog.nameplate)·코드 스킨 공통
         this.nameT.x = nw / 2;
-        this.showPortrait(info, line.expr);
+        const left = resumed && fxv.act === 'exit' && ![...this.portraits.values()].some((p) => p.id === speakerId(info)); // 이미 퇴장한 뒤의 재배치: 다시 세우지 않음
+        if (left || fxv.offscreen) this.clearFocus(); else this.showPortrait(info, line.expr); // 화면 밖 목소리: 서 있는 초상은 그대로 두고 모두 어둡게
+        this.acting.play(this.activeP, fxv, resumed);
         this.log.push(`${info.name}: ${text}`);
         if (this.log.length > 60) this.log.shift();
+        audio.play('sfx_tut_msg_tick');
+        this.typeText(text, instant, fxv, resumed);
+    }
+
+    // 본문 타이핑(대사·지문 공용)
+    typeText(text, instant, { style, cut }, resumed) {
         this.typing?.remove();
         this.typing = null;
-        const shown = this.fitBody(text); // 줄바꿈을 미리 확정한 본문(타이핑 중 어절이 다음 줄로 튀지 않게)
+        const st = LINE_STYLES[style];
+        this.text.setAlpha(st?.alpha ?? 1);
+        const shown = this.fitBody(text, st?.size); // 줄바꿈을 미리 확정한 본문(타이핑 중 어절이 다음 줄로 튀지 않게)
         this.nextMark.setVisible(false);
-        audio.play('sfx_tut_msg_tick');
-        if (instant || isInstant() || settings.get().fxLevel === 2) { this.text.setText(shown); this.nextMark.setVisible(true); return; }
-        let n = 0;
         this.full = shown;
+        if (instant || isInstant() || settings.get().fxLevel === 2) { this.typed(false, resumed); return; } // 한 번에 표시한 줄은 읽을 시간이 없으므로 cut 을 적용하지 않는다
+        this.cutting = cut;
+        let n = 0;
         this.text.setText('');
         // 지역 참조(ev)로 정리: 클릭(advance)·다음 줄이 this.typing 을 먼저 null 로 만든 뒤 같은 프레임에 콜백이 한 번 더 불려도 null.remove() 가 나지 않게
         const ev = this.time.addEvent({
-            delay: TYPE_MS / settings.get().speed, loop: true,
+            delay: (TYPE_MS * (st?.type ?? 1)) / settings.get().speed, loop: true,
             callback: () => {
                 if (this.typing !== ev) { ev.remove(); return; }
                 n += 1; this.text.setText(shown.slice(0, n));
-                if (n >= shown.length) { ev.remove(); this.typing = null; this.nextMark.setVisible(true); }
+                if (n >= shown.length) this.typed(this.cutting);
             },
         });
         this.typing = ev;
+    }
+
+    // 글자가 다 나옴(타이핑 끝·클릭으로 전체 표시·즉시 표시 공통)
+    typed(cut, resumed = false) {
+        this.typing?.remove();
+        this.typing = null;
+        this.text.setText(this.full);
+        this.acting.lineDone(resumed);
+        if (cut && this.lineIndex + 1 < this.lines.length) { this.waitBeat(CUT_MS, () => this.showLine(this.lineIndex + 1)); return; } // 말 끊김: 클릭 없이 다음 줄
+        this.nextMark.setVisible(true);
+    }
+
+    // 줄 사이 대기. 로그·건너뛰기 창이 열려 있는 동안은 넘어가지 않는다
+    waitBeat(ms, fn, pause = false) {
+        this.clearBeat();
+        const fire = () => {
+            if (this.modalCount) { this.beat.ev = this.time.delayedCall(120, fire); return; }
+            this.beat = null;
+            fn();
+        };
+        this.beat = { fn, pause, ev: this.time.delayedCall(ms, fire) };
+    }
+
+    clearBeat() { this.beat?.ev.remove(); this.beat = null; }
+
+    setLineBgm(key) {
+        this.lineBgm = key;
+        if (key === 'stop') audio.stopBgm(); else audio.bgm(key, this);
+    }
+
+    // act 줄의 초상과 줄 bgm 을 미리 받기(등장 순간 실루엣이 보이거나 음악이 늦지 않게). 필드가 없는 대본은 요청 없음
+    prefetchActing() {
+        const v = this.lines.map((l) => [l, readActing(l, audio.isBgmSlot)]);
+        audio.prefetchBgm([...new Set(v.map(([, a]) => a.bgm).filter((k) => k && k !== 'stop'))], this);
+        v.forEach(([l, a]) => { if (a.act && l.speaker !== 'caption' && l.speaker !== 'narrator') this.portraitTexFor(speakerInfo(l.speaker), l.expr); });
     }
 
     // 지문(caption) 줄: 이름표 숨김 + 본문 기울임·옅은 금색, 화면의 초상은 모두 흐리게(화자 없음). 타이핑·로그는 일반 줄과 같다
@@ -391,36 +499,32 @@ export class DialogueScene extends Phaser.Scene {
         this.text.setColor(on ? '#e6d29a' : this.text0.color).setFontStyle(on ? 'italic' : this.text0.fontStyle);
     }
 
-    showCaptionLine(text, instant) {
+    showCaptionLine(text, instant, fxv, resumed) {
         this.setCaptionStyle(true);
         this.portraits.forEach((p) => { p.img?.setTint?.(0x5c6070); tween(this, { targets: p.c, to: { alpha: 1 }, duration: 160 }); }); // 지문 줄: 초상은 불투명 유지 + 어둡게 틴트(사용자 2026-11-04 '반투명 -> 불투명', 이전 알파 0.45)
         this.activeP = null;
         this.log.push(`(지문) ${text}`);
         if (this.log.length > 60) this.log.shift();
-        this.typing?.remove(); this.typing = null;
-        const shown = this.fitBody(text);
-        this.nextMark.setVisible(false);
-        if (instant || isInstant() || settings.get().fxLevel === 2) { this.text.setText(shown); this.nextMark.setVisible(true); return; }
-        let n = 0; this.full = shown; this.text.setText('');
-        const ev = this.time.addEvent({ delay: TYPE_MS / settings.get().speed, loop: true, callback: () => { if (this.typing !== ev) { ev.remove(); return; } n += 1; this.text.setText(shown.slice(0, n)); if (n >= shown.length) { ev.remove(); this.typing = null; this.nextMark.setVisible(true); } } });
-        this.typing = ev;
+        this.typeText(text, instant, fxv, resumed);
     }
 
     // 본문이 패널을 넘치면(긴 대사 x 글자 크기 '매우 크게') 넘치지 않을 때까지 글자를 줄인다(최소 14px). 타이핑 전에 전체 문장으로 잰다
     // 반환: 확정 글자 크기 기준으로 줄바꿈을 미리 넣은 문자열(prewrapText: 한 글자 어절 묶기 + 줄바꿈 확정)
-    fitBody(text) {
+    fitBody(text, mult = 1) { // mult = 줄 style 배율(외침·속삭임)
         const t = this.text;
-        t.setFontSize(this.textFs);
+        let px = Math.max(14, Math.round((parseInt(this.textFs, 10) || 20) * mult));
+        t.setFontSize(mult === 1 ? this.textFs : px);
         let shown = prewrapText(t, text);
         t.setText(shown);
-        let px = parseInt(this.textFs, 10) || 20;
         while (px > 14 && t.height > this.textMaxH) { px -= 1; t.setFontSize(px); shown = prewrapText(t, text); t.setText(shown); }
         return shown;
     }
 
     advance() {
-        if (!this.lines.length) return;
-        if (this.typing) { this.typing.remove(); this.typing = null; this.text.setText(this.full); this.nextMark.setVisible(true); return; } // 타이핑 중: 전체 표시
+        if (!this.lines.length || this.finished) return;
+        if (this.beat?.pause) { const { fn } = this.beat; this.clearBeat(); fn(); return; } // 멈춤 중: 바로 다음 줄
+        if (this.typing) { this.typed(this.cutting); return; } // 타이핑 중: 전체 표시
+        this.clearBeat();
         audio.play('sfx_tut_next');
         this.hideCaption();
         if (this.lineIndex + 1 >= this.lines.length) {
@@ -449,6 +553,7 @@ export class DialogueScene extends Phaser.Scene {
         const st = this.steps[this.stepIndex];
         this.meta = this.stepMeta(st);
         this.lines = st.lines;
+        this.planStage();
         this.setBackground(this.meta.bgKey); // 스텝마다 배경이 바뀌면 크로스페이드
         this.showLine(0);
         this.showCaption(this.meta.caption);
@@ -458,6 +563,10 @@ export class DialogueScene extends Phaser.Scene {
     async finish(kind = 'end') {
         if (this.finished) return;
         this.finished = true;
+        this.clearBeat();
+        this.typing?.remove(); this.typing = null;
+        this.acting?.clear();
+        if (this.lineBgm) audio.bgm(this.baseBgm, this); // 줄 bgm 으로 바뀐 음악을 장면 시작 때 음악으로(다음 화면이 자기 트랙을 정하면 그쪽이 우선)
         this.lineFx?.clear(); // 스킵·ESC·끝: 암전·흔들림을 남기지 않음
         audio.play('sfx_tut_complete');
         const n = this.next ?? { scene: 'Lobby', data: { tab: 'stage' } };
